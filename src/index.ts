@@ -1,264 +1,216 @@
-// ==========================================
-// 1. STEALTH & INFRASTRUCTURE LAYER
-// ==========================================
-import { chromium } from "playwright";
-import type { BrowserContext, Page } from "playwright";
-import * as fs from "fs";
-import { spawn, ChildProcess } from "child_process"; // Import ChildProcess
-import { Writable } from "stream"; // Import Writable for capturing stderr
+import express from 'express';
+import type { Request, Response, NextFunction } from 'express';
+import cors from 'cors';
+import { MemoryQueue } from './queues/memory.queue';
+import { AutomationTask } from './types';
+import { AutomationWorker } from './worker';
+import { generateTaskId } from './utils/generate-uuid';
+import { log } from './utils/logger';
 
-interface AutomationTask {
-  id: string;
-  targetUrl: string;
-  payload: {
-    userId?: string;
-    searchQuery?: string;
-  };
-}
+export class AutomationServer {
+  private app: express.Application;
+  private queue: MemoryQueue;
+  private worker: AutomationWorker;
+  private isRunning: boolean = false;
 
-const STORAGE_STATE_PATH = "auth_state.json";
-const DEFAULT_CHROME_PATH =
-  "C:\\Users\\kehinde\\AppData\\Local\\ms-playwright\\chromium_headless_shell-1228\\chrome-headless-shell-win64\\chrome-headless-shell.exe";
+  constructor(queue: MemoryQueue) {
+    this.app = express();
+    this.queue = queue;
+    this.worker = new AutomationWorker();
 
-// ==========================================
-// 1. STEALTH & INFRASTRUCTURE LAYER
-// ==========================================
-class BrowserManager {
-  private context: BrowserContext | null = null;
-  private browserProcess: ChildProcess | null = null;
+    // Set worker on queue
+    this.queue.setWorker(this.worker);
 
-  async getPersistentContext(port = 9222): Promise<BrowserContext> {
-    if (!this.context) {
-      console.log("Launching core browser engine via isolated process...");
+    this.setupMiddleware();
+    this.setupRoutes();
+    this.setupErrorHandling();
+  }
 
-      const uniqueTempDir = `C:/Users/kehinde/AppData/Local/Temp/playwright_isolated_${Date.now()}`;
-      const chromePath = process.env.CHROME_PATH || DEFAULT_CHROME_PATH;
+  private setupMiddleware(): void {
+    this.app.use(cors());
+    this.app.use(express.json({ limit: '10mb' }));
+    this.app.use(express.urlencoded({ extended: true }));
 
-      const args = [
-        "--headless",
-        `--remote-debugging-port=${port}`,
-        "--remote-debugging-address=127.0.0.1",
-        `--user-data-dir=${uniqueTempDir}`,
-        "--disable-blink-features=AutomationControlled",
-        "--disable-gpu",
-        "--single-process",
-      ];
+    // Request logging
+    this.app.use((req: Request, res: Response, next: NextFunction) => {
+      log.info(`📨 ${req?.method} ${req?.path}`);
+      next();
+    });
+  }
 
-      this.browserProcess = spawn(chromePath, args, { detached: false });
+  private setupRoutes(): void {
+    // Health check
+    this.app.get('/health', (req: Request, res: Response) => {
+      res.json({
+        status: 'healthy',
+        timestamp: new Date().toISOString(),
+        queueSize: this.queue['pendingQueue'].length,
+        processing: this.queue['processing'].size,
+        activeWorkers: this.queue['activeWorkers'],
+      });
+    });
 
-      // Robust connection loop instead of fixed timeout
-      let wsEndpoint: string | null = null;
-      const stderrBuffer: string[] = [];
+    // Submit task
+    this.app.post('/api/tasks', async (req: Request, res: Response) => {
+      try {
+        const taskData = req.body as Partial<AutomationTask>;
 
-      // Capture stderr to find the DevTools WebSocket URL
-      if (this.browserProcess.stderr) {
-        this.browserProcess.stderr.on("data", (data) => {
-          const output = data.toString();
-          stderrBuffer.push(output);
-          const match = output.match(/DevTools listening on (ws:\/\/.*)/);
-          if (match && match[1]) {
-            wsEndpoint = match[1];
-          }
+        // Validate required fields
+        if (!taskData.target?.url) {
+          return res.status(400).json({ error: 'Missing target URL' });
+        }
+        if (!taskData.credentials?.username || !taskData.credentials?.password) {
+          return res.status(400).json({ error: 'Missing credentials' });
+        }
+
+        // Build complete task
+        const task: AutomationTask = {
+          id: taskData.id || generateTaskId(),
+          type: taskData.type || 'search',
+          target: taskData.target,
+          credentials: taskData.credentials,
+          params: taskData.params || {},
+          execution: {
+            priority: taskData.execution?.priority || 5,
+            maxRetries: taskData.execution?.maxRetries || 3,
+            timeout: taskData.execution?.timeout || 60000,
+            headless: taskData.execution?.headless ?? false,
+            useProxy: taskData.execution?.useProxy ?? false,
+            proxyUrl: taskData.execution?.proxyUrl,
+          },
+          metadata: {
+            submittedAt: new Date().toISOString(),
+            submittedBy: taskData.metadata?.submittedBy || 'api',
+            tags: taskData.metadata?.tags || [],
+          },
+        };
+
+        // Add to queue
+        const taskId = await this.queue.add(task);
+
+        res.status(202).json({
+          status: 'accepted',
+          taskId: taskId,
+          message: 'Task submitted successfully',
+        });
+      } catch (error) {
+        res.status(500).json({
+          error: 'Failed to submit task',
+          message: (error as Error).message,
         });
       }
+    });
 
-      // Wait for the WebSocket endpoint to be available
-      let attempts = 0;
-      const maxEndpointWaitAttempts = 20; // Max 10 seconds (20 * 500ms)
-      while (!wsEndpoint && attempts < maxEndpointWaitAttempts) {
-        attempts++;
-        await new Promise((resolve) => setTimeout(resolve, 500));
-      }
-
-      if (!wsEndpoint) {
-        this.browserProcess.kill(); // Kill the process if endpoint not found
-        throw new Error(
-          `Could not find DevTools WebSocket endpoint in browser stderr output after ${maxEndpointWaitAttempts * 500}ms. Stderr: ${stderrBuffer.join("")}`,
-        );
-      }
-
-      console.log(
-        `Connecting Playwright directly over Chrome DevTools Protocol (CDP) to ${wsEndpoint}...`,
-      );
-
-      // Robust connection loop using the actual wsEndpoint
-      let connected = false;
-      while (!connected && attempts < 10) {
-        try {
-          const browser = await chromium.connectOverCDP(wsEndpoint);
-          const contexts = browser.contexts();
-          // @ts-ignore
-          this.context =
-            contexts.length > 0 ? contexts[0] : await browser.newContext();
-          connected = true;
-        } catch (e) {
-          attempts++;
-          await new Promise((resolve) => setTimeout(resolve, 500));
-        }
-      }
-
-      if (!this.context)
-        throw new Error("Could not connect to browser via CDP");
-      console.log(`Successfully connected to CDP at ${wsEndpoint}`);
-    }
-    return this.context;
-  }
-
-  async close() {
-    if (this.context) {
-      await this.context.close();
-      this.context = null;
-    }
-    if (this.browserProcess) {
-      this.browserProcess.kill();
-      this.browserProcess = null;
-    }
-  }
-}
-// ==========================================
-// 2. SELF-HEALING & INTERACTION LAYER
-// ==========================================
-class AutomationActionEngine {
-  async retryAction(action: () => Promise<void>, retries = 2): Promise<void> {
-    for (let i = 0; i <= retries; i++) {
+    // Get task status
+    this.app.get('/api/tasks/:taskId', async (req, res) => {
       try {
-        await action();
-        return;
-      } catch (error) {
-        if (i === retries) throw error;
-        console.warn(`⚠️ Action failed, retrying (${i + 1}/${retries})...`);
-      }
-    }
-  }
+        const { taskId } = req.params;
+        const status = await this.queue.getStatus(taskId);
 
-  async executeWorkflow(page: Page, task: AutomationTask) {
-    console.log(`Navigating to target URL: ${task.targetUrl}`);
-    await page.goto(task.targetUrl, { waitUntil: "domcontentloaded" });
-
-    // SCENARIO 1: Session State Simulation
-    if (!fs.existsSync(STORAGE_STATE_PATH)) {
-      console.log(
-        "No persistent state found. Initializing login workflow check...",
-      );
-
-      // Dynamic self-healing fallback locator loop
-      await this.retryAction(async () => {
-        try {
-          console.log("Trying primary CSS selector strategy...");
-          await page.locator("#login-button-v2").click({ timeout: 1500 });
-        } catch {
-          console.log(
-            "Primary selector failed. Falling back to semantic search engine locator...",
-          );
-          // Fall back to a standard button fallback if layout changed
-          const loginBtn = page
-            .getByRole("button", { name: /download|submit/i })
-            .first();
-          if (await loginBtn.isVisible()) {
-            await loginBtn.click({ timeout: 1500 });
-          } else {
-            throw new Error(
-              "UI Mutation detected: Target interactions could not be matched.",
-            );
-          }
+        if (status.status === 'not_found') {
+          return res.status(404).json({ error: 'Task not found' });
         }
-      });
 
-      console.log("Saving browser tokens down to persistent storage state...");
-      await page.context().storageState({ path: STORAGE_STATE_PATH });
-    } else {
-      console.log(
-        "Skipped login execution via pre-existing session state injection.",
-      );
-    }
+        res.json(status);
+      } catch (error) {
+        res.status(500).json({
+          error: 'Failed to get task status',
+          message: (error as Error).message,
+        });
+      }
+    });
 
-    console.log("Simulating nested form navigation and input structures...");
-  }
-}
-
-// ==========================================
-// 3. ASYNCHRONOUS ORCHESTRATION & TELEMETRY
-// ==========================================
-class AutomationWorker {
-  private browserManager = new BrowserManager();
-  private actionEngine = new AutomationActionEngine();
-  public taskQueue: AutomationTask[] = [];
-  private isRunning = false;
-
-  public addTask(task: AutomationTask) {
-    this.taskQueue.push(task);
-  }
-
-  public async startWorkerLoop() {
-    if (this.isRunning) return;
-    this.isRunning = true;
-
-    // FIXED: Correctly calls the matching method name on BrowserManager
-    const context = await this.browserManager.getPersistentContext();
-
-    while (this.taskQueue.length > 0) {
-      const currentTask = this.taskQueue.shift();
-      if (!currentTask) break;
-
-      console.log(`\n============================`);
-      console.log(`🚀 RUNNING WORKER JOB ID: ${currentTask.id}`);
-      console.log(`============================`);
-
+    // Get all tasks
+    this.app.get('/api/tasks', async (req, res) => {
       try {
-        const page = await context.newPage();
-        await this.actionEngine.executeWorkflow(page, currentTask);
-        console.log(`✅ Job ${currentTask.id} completed successfully.`);
-        await page.close(); // Prevent tab memory leaks
+        const { status } = req.query;
+        const jobs = await this.queue.getJobs(status as string);
+
+        res.json({
+          tasks: jobs.map(job => ({
+            id: job.task.id,
+            status: job.status,
+            attempts: job.attempts,
+            maxAttempts: job.maxAttempts,
+            startedAt: job.startedAt,
+            completedAt: job.completedAt,
+            result: job.result,
+            error: job.error,
+          })),
+        });
       } catch (error) {
-        console.error(`❌ Job ${currentTask.id} hit a critical error layout.`);
-        const pages = context.pages();
-        if (pages.length > 0) {
-          await this.captureTelemetry(pages?.[0]!, currentTask.id);
-        }
+        res.status(500).json({
+          error: 'Failed to get tasks',
+          message: (error as Error).message,
+        });
       }
-    }
-    this.isRunning = false;
-    console.log(
-      "\n🏁 All asynchronous pipeline jobs complete. Worker entering standby.",
+    });
+
+    // Delete task
+    this.app.delete('/api/tasks/:taskId', async (req, res) => {
+      try {
+        const { taskId } = req.params;
+        await this.queue.remove(taskId);
+        res.json({ message: 'Task removed successfully' });
+      } catch (error) {
+        res.status(500).json({
+          error: 'Failed to remove task',
+          message: (error as Error).message,
+        });
+      }
+    });
+
+    // Stats endpoint
+    this.app.get('/api/stats', (req, res) => {
+      const allJobs = Array.from(this.queue['jobs'].values());
+      const stats = {
+        total: allJobs.length,
+        pending: allJobs.filter(j => j.status === 'pending').length,
+        processing: allJobs.filter(j => j.status === 'processing').length,
+        completed: allJobs.filter(j => j.status === 'completed').length,
+        failed: allJobs.filter(j => j.status === 'failed').length,
+        activeWorkers: this.queue['activeWorkers'],
+        concurrency: this.queue['concurrency'],
+      };
+      res.json(stats);
+    });
+  }
+
+  private setupErrorHandling(): void {
+    this.app.use(
+      (err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
+        log.error('Server error:', err);
+        res.status(500).json({
+          error: 'Internal server error',
+          message: err.message,
+        });
+      }
     );
   }
 
-  private async captureTelemetry(page: Page, taskId: string) {
-    try {
-      await page.screenshot({ path: `telemetry_${taskId}.png` });
-      const html = await page.content();
-      fs.writeFileSync(`telemetry_${taskId}.html`, html);
-      console.log(
-        `📸 Telemetry written cleanly to folder for debugging: [telemetry_${taskId}]`,
-      );
-    } catch (telemetryErr) {
-      console.error(
-        "Failed to generate debug telemetry file assets",
-        telemetryErr,
-      );
-    }
+  async start(port: number = 3000): Promise<void> {
+    return new Promise(resolve => {
+      this.app.listen(port, () => {
+        this.isRunning = true;
+        log.info(`🚀 Server running on http://localhost:${port}`);
+        log.info(`📊 Stats: http://localhost:${port}/api/stats`);
+        resolve();
+      });
+    });
+  }
+
+  async shutdown(): Promise<void> {
+    log.info('🛑 Shutting down server...');
+    this.isRunning = false;
+    await this.queue.close();
+    await this.worker.shutdown();
+    log.info('✅ Server shutdown complete');
   }
 }
 
-// ==========================================
-// MAIN LOOP RUNNER
-// ==========================================
-const worker = new AutomationWorker();
+(() => {
+  const queue = new MemoryQueue(200);
+  const server = new AutomationServer(queue);
 
-(async () => {
-  console.log("Initializing Main Automation Loop Worker Engine...");
-
-  worker.addTask({
-    id: "task_A01",
-    targetUrl: "https://todomvc.com",
-    payload: {},
-  });
-  worker.addTask({
-    id: "task_A02",
-    targetUrl: "https://todomvc.com",
-    payload: {},
-  });
-
-  await worker.startWorkerLoop();
-  console.log("\nProcess completed successfully.");
+  server.start(3000);
 })();
